@@ -1,135 +1,145 @@
-# check_server.py
+"""Smoke test: connect to server.py over stdio and call every tool once.
+
+Run:  .venv/bin/python check_server.py
+Live network calls are made (api.mercari.jp); set MERCARI_CACHE_TTL=0 to bypass cache.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import json
-import logging
+import os
+import sys
+import tempfile
+
 from fastmcp import Client
-from fastmcp.exceptions import ClientError
 
-# Configure basic logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("mcp_checker")
-
-# --- Configuration ---
 SERVER_FILE = "server.py"
-TOOL_TO_CALL = "search_mercari_jp"
-
-# --- Parameters for the Tool Call ---
-SEARCH_PARAMS = {
-    "keyword": "iPhone15 Pro 256GB",
-    "exclude_keywords": "11 12 13 14 16 ジャンク max", # "junk" in Japanese
-    "min_price": 100000,
-    "max_price": 150000
+EXPECTED_TOOLS = {
+    "search_mercari_jp",
+    "search_summary",
+    "get_item_detail",
+    "seller_check",
+    "price_check",
+    "watch_add",
+    "watch_list",
+    "watch_remove",
+    "watch_check",
 }
 
-async def check_server():
-    """
-    Connects to the FastMCP server, checks if the expected tool is available,
-    and attempts to call the tool with specific parameters.
-    """
-    logger.info(f"Attempting to connect to server script: {SERVER_FILE}")
-    tool_found = False
-    tool_call_successful = False
-    final_status = "FAILURE" # Default to failure
 
+def _payload(res) -> dict:
+    """Extract the JSON dict a tool returned from a CallToolResult."""
+    txt = res.content[0].text if getattr(res, "content", None) else ""
     try:
-        # Create a client targeting the server file (implies stdio transport)
-        async with Client(SERVER_FILE) as client:
-            logger.info("Successfully connected to the server.")
-
-            # --- Check 1: List Tools ---
-            logger.info("Listing available tools...")
-            try:
-                tools = await client.list_tools()
-                tool_names = [tool.name for tool in tools]
-                logger.info(f"Found tools: {tool_names}")
-
-                if TOOL_TO_CALL in tool_names:
-                    logger.info(f"Expected tool '{TOOL_TO_CALL}' found.")
-                    tool_found = True
-                else:
-                    logger.error(f"FAILURE: Expected tool '{TOOL_TO_CALL}' NOT found.")
-                    print("\n--- Server Check Result: FAILURE ---")
-                    print(f"Connected to the server, but the expected tool '{TOOL_TO_CALL}' was not found.")
-                    print(f"Available tools: {tool_names}")
-                    return # Exit if tool not found
-
-            except ClientError as e:
-                logger.error(f"FAILURE: Error while listing tools: {e}")
-                print("\n--- Server Check Result: FAILURE ---")
-                print(f"Connected to the server, but failed to list tools: {e}")
-                return # Exit on listing error
-            except Exception as e:
-                 logger.error(f"FAILURE: An unexpected error occurred while listing tools: {e}", exc_info=True)
-                 print("\n--- Server Check Result: FAILURE ---")
-                 print(f"An unexpected error occurred: {e}")
-                 return # Exit on unexpected error
-
-            # --- Check 2: Call the Tool (if found) ---
-            if tool_found:
-                logger.info(f"Attempting to call tool '{TOOL_TO_CALL}' with params: {SEARCH_PARAMS}")
-                try:
-                    results = await client.call_tool(
-                        TOOL_TO_CALL,
-                        SEARCH_PARAMS
-                    )
-                    logger.info(f"Tool '{TOOL_TO_CALL}' executed.")
-                    tool_call_successful = True # Mark as successful if call doesn't raise ClientError
-
-                    # Process and print results
-                    if results:
-                        items_list_json = results[0].text
-                        items_list = json.loads(items_list_json)
-
-                        if items_list:
-                            logger.info(f"Tool call successful. Found {len(items_list)} items:")
-                            print("\n--- Mercari Search Results (First 10) ---")
-                            for item in items_list[:10]:
-                                print(f"- {item['name']} ({item['price']} JPY): {item['url']}")
-                            if len(items_list) > 10:
-                                print(f"... and {len(items_list) - 10} more.")
-                        else:
-                            logger.info("Tool call successful, but no items found matching the criteria.")
-                            print("\n--- Mercari Search Results ---")
-                            print("No items found matching the criteria.")
-                    else:
-                         logger.warning("Tool call successful, but returned no results content.")
-                         print("\n--- Mercari Search Results ---")
-                         print("Tool executed but returned no results.")
-
-                except ClientError as e:
-                    # This catches errors reported *by the tool* via MCP
-                    logger.error(f"FAILURE: Tool '{TOOL_TO_CALL}' reported an error: {e}")
-                    print("\n--- Server Check Result: FAILURE ---")
-                    print(f"The tool '{TOOL_TO_CALL}' executed but reported an error: {e}")
-                except Exception as e:
-                    # This catches other errors during the call (e.g., client-side issues)
-                    logger.error(f"FAILURE: An unexpected error occurred while calling tool '{TOOL_TO_CALL}': {e}", exc_info=True)
-                    print("\n--- Server Check Result: FAILURE ---")
-                    print(f"An unexpected error occurred while calling the tool: {e}")
-
-            # --- Final Status ---
-            if tool_found and tool_call_successful:
-                final_status = "SUCCESS"
-                print("\n--- Server Check Result: SUCCESS ---")
-                print(f"The server is running, '{TOOL_TO_CALL}' tool is available and was called successfully.")
-            elif tool_found and not tool_call_successful:
-                # Already printed failure message in the except block
-                pass
-            # else: tool not found, already printed failure
+        return json.loads(txt)
+    except (TypeError, ValueError):
+        return {"raw": txt}
 
 
-    except ConnectionRefusedError:
-        logger.error(f"FAILURE: Connection refused. Is the server script ({SERVER_FILE}) running?")
-        print("\n--- Server Check Result: FAILURE ---")
-        print(f"Could not connect. Make sure '{SERVER_FILE}' is running in another terminal.")
-    except FileNotFoundError:
-         logger.error(f"FAILURE: Server script '{SERVER_FILE}' not found in the current directory.")
-         print("\n--- Server Check Result: FAILURE ---")
-         print(f"Server script '{SERVER_FILE}' not found. Make sure it's in the same directory or provide the correct path.")
-    except Exception as e:
-        logger.error(f"FAILURE: An unexpected error occurred during connection: {e}", exc_info=True)
-        print("\n--- Server Check Result: FAILURE ---")
-        print(f"An unexpected error occurred during connection: {e}")
+async def check_server() -> int:
+    failures: list[str] = []
+
+    def check(cond: bool, msg: str) -> None:
+        print(("  PASS " if cond else "  FAIL ") + msg)
+        if not cond:
+            failures.append(msg)
+
+    async with Client(SERVER_FILE) as client:
+        tools = await client.list_tools()
+        names = {t.name for t in tools}
+        print(f"tools ({len(names)}): {sorted(names)}")
+        check(EXPECTED_TOOLS <= names, "all expected tools present")
+
+        # 1. search (price asc)
+        r = _payload(
+            await client.call_tool(
+                "search_mercari_jp",
+                {
+                    "keyword": "iPhone15 Pro 256GB",
+                    "exclude_keywords": "junk",
+                    "limit": 5,
+                    "sort": "price",
+                    "order": "asc",
+                },
+            )
+        )
+        items = r.get("items", [])
+        prices = [i["price"] for i in items]
+        print("search:", r.get("count"), "items, prices", prices, "pages", r.get("pages_fetched"))
+        check(r.get("count", 0) > 0, "search returns items")
+        check(prices == sorted(prices), "search honours sort=price asc")
+        check(all("ジャンク" not in i["name"] for i in items), "exclude junk applied")
+        check(all(i.get("id") and i.get("url") and i.get("image") for i in items), "items carry id/url/image")
+
+        # 1b. native price filter
+        r2 = _payload(
+            await client.call_tool(
+                "search_mercari_jp",
+                {"keyword": "iPhone15 Pro 256GB", "min_price": 150000, "max_price": 170000, "limit": 10},
+            )
+        )
+        check(
+            all(150000 <= i["price"] <= 170000 for i in r2.get("items", [])),
+            "native price filter respected",
+        )
+
+        # 2. detail
+        if items:
+            det = _payload(await client.call_tool("get_item_detail", {"item": items[0]["url"]}))
+            print("detail:", det.get("name"), "|", det.get("condition"), "| seller", (det.get("seller") or {}).get("name"))
+            check(det.get("id") == items[0]["id"], "detail resolves URL to the same item id")
+            check(bool(det.get("condition")) and bool(det.get("seller")), "detail has condition + seller")
+            check("error" not in det, "detail has no error")
+
+            # 3. seller check
+            sc = _payload(await client.call_tool("seller_check", {"item": items[0]["id"]}))
+            print("seller:", (sc.get("seller") or {}).get("name"), "| level", (sc.get("assessment") or {}).get("level"))
+            check("assessment" in sc, "seller_check returns assessment")
+
+        # 4. price check (sold comps)
+        pc = _payload(
+            await client.call_tool(
+                "price_check",
+                {"keyword": "iPhone15 Pro 256GB", "sample_size": 120, "compare_price": 100000},
+            )
+        )
+        print("price_check:", pc.get("sample"), "| stats", pc.get("stats"))
+        check(bool(pc.get("stats")), "price_check returns stats")
+        check("assessment" in pc, "price_check assesses compare_price")
+
+        # 5. summary
+        sm = _payload(
+            await client.call_tool(
+                "search_summary",
+                {"keyword": "iPhone15 Pro 256GB", "limit": 20, "enrich_top": 3},
+            )
+        )
+        print("summary: n=", sm.get("sample_size"), "stats=", bool(sm.get("stats")), "by_condition=", len(sm.get("by_condition") or []))
+        check(bool(sm.get("stats")) and len(sm.get("cheapest") or []) > 0, "summary has stats + cheapest")
+        check(bool(sm.get("by_condition")), "summary enriched condition groups")
+
+        # 6. watchlist lifecycle (temp data dir already set by caller)
+        w = _payload(
+            await client.call_tool(
+                "watch_add", {"keyword": "iPhone15 Pro 256GB", "max_price": 120000, "name": "smoke test"}
+            )
+        )
+        wid = w.get("id")
+        check(bool(wid), "watch_add returns id")
+        wcheck = _payload(await client.call_tool("watch_check", {"watch_id": wid, "limit": 5}))
+        res0 = (wcheck.get("results") or [{}])[0]
+        check(res0.get("baseline") is True, "first watch_check is a baseline")
+        wl = _payload(await client.call_tool("watch_list", {}))
+        check(any(x["id"] == wid for x in wl.get("watches", [])), "watch_list shows the watch")
+        rm = _payload(await client.call_tool("watch_remove", {"watch_id": wid}))
+        check(rm.get("removed") is True, "watch_remove works")
+
+    print("\nRESULT:", "SUCCESS" if not failures else f"FAILURE ({len(failures)})")
+    return 0 if not failures else 1
+
 
 if __name__ == "__main__":
-    asyncio.run(check_server())
+    if not os.environ.get("MERCARI_MCP_DATA_DIR"):
+        os.environ["MERCARI_MCP_DATA_DIR"] = tempfile.mkdtemp(prefix="mercari-mcp-smoke-")
+    sys.exit(asyncio.run(check_server()))

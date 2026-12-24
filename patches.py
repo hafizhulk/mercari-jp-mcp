@@ -14,6 +14,7 @@ Import this module before calling ``mercari.search``.
 
 import base64
 import json
+import random
 import time
 from typing import Any, Callable
 
@@ -26,6 +27,8 @@ import mercari.mercari as _mercari
 _P256_COORD_BYTES = 32
 _MAX_ATTEMPTS = 4
 _RETRY_BACKOFF_SECONDS = 1.5
+_RETRY_STATUSES = (401, 429, 500, 502, 503, 504)
+_REQUEST_TIMEOUT_SECONDS = 30
 
 
 def _b64url(raw: bytes) -> str:
@@ -69,8 +72,25 @@ def _generate_dpop(*, uuid: str, method: str, url: str) -> str:
     return "{}.{}".format(signing_input, _b64url(signature))
 
 
+def _retry_delay(attempt: int, response: "requests.Response | None" = None) -> float:
+    """Backoff with a little jitter; honour Retry-After on 429 when present."""
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, min(30.0, float(retry_after)))
+            except ValueError:
+                pass
+    base = _RETRY_BACKOFF_SECONDS * (attempt + 1)
+    return base + random.uniform(0, 0.4)
+
+
 def _fetch(url: str, data: dict, parser: Callable[[Any], Any], method: str = "POST"):
-    """Upstream ``fetch`` plus a fresh token and bounded retry on 401/429/5xx."""
+    """Upstream ``fetch`` plus a fresh token and bounded retry.
+
+    Retries on 401/429/5xx (with a fresh DPoP token each attempt), on
+    ``Retry-After`` when the API sends one, and on timeout/connection errors.
+    """
     last_error: Exception | None = None
 
     for attempt in range(_MAX_ATTEMPTS):
@@ -84,12 +104,23 @@ def _fetch(url: str, data: dict, parser: Callable[[Any], Any], method: str = "PO
         }
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
 
-        if method == "POST":
-            response = requests.post(url, headers=headers, data=body, timeout=30)
-        else:
-            response = requests.get(
-                url, headers=headers, params=_mercari.convert_booleans(data), timeout=30
-            )
+        try:
+            if method == "POST":
+                response = requests.post(
+                    url, headers=headers, data=body, timeout=_REQUEST_TIMEOUT_SECONDS
+                )
+            else:
+                response = requests.get(
+                    url,
+                    headers=headers,
+                    params=_mercari.convert_booleans(data),
+                    timeout=_REQUEST_TIMEOUT_SECONDS,
+                )
+        except requests.RequestException as exc:  # timeout, reset, DNS, ...
+            last_error = exc
+            if attempt < _MAX_ATTEMPTS - 1:
+                time.sleep(_retry_delay(attempt))
+            continue
 
         if response.status_code == 200:
             return parser(response.json())
@@ -97,10 +128,10 @@ def _fetch(url: str, data: dict, parser: Callable[[Any], Any], method: str = "PO
         last_error = requests.HTTPError(
             "{} for url: {}".format(response.status_code, url), response=response
         )
-        if response.status_code not in (401, 429) and response.status_code < 500:
+        if response.status_code not in _RETRY_STATUSES:
             raise last_error
         if attempt < _MAX_ATTEMPTS - 1:
-            time.sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
+            time.sleep(_retry_delay(attempt, response))
 
     raise last_error  # type: ignore[misc]
 
