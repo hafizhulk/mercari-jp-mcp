@@ -16,7 +16,7 @@ seller checks, a watchlist and caching.
 ## Setup
 
 ```bash
-git clone <repo-url> mercari-jp-mcp
+git clone https://github.com/hafizhulk/mercari-jp-mcp.git
 cd mercari-jp-mcp
 uv venv
 uv pip install -e ".[dev]"
