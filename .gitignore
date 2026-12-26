@@ -11,3 +11,7 @@ wheels/
 # Virtual environments
 .venv
 .venv/
+# Local deployment credentials and state
+.env
+.env.*
+data/

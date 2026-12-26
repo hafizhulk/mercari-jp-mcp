@@ -16,7 +16,21 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [tool.setuptools]
-py-modules = ["server", "check_server", "mercari_client", "watchlist"]
+py-modules = ["server", "remote_config", "patches", "check_server", "mercari_client", "watchlist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# mercari 2.2.1 pins these 2021 dependencies exactly. Override the obsolete
+# networking/crypto stack for modern Python and the public OAuth deployment.
+override-dependencies = [
+    "cffi>=1.17.1",
+    "cryptography>=44.0.3",
+    "certifi>=2025.8.3",
+    "charset-normalizer>=3.4.0",
+    "idna>=3.10",
+    "pycparser>=2.22",
+    "requests>=2.32.5",
+    "urllib3>=2.6.3",
+]

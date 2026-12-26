@@ -11,6 +11,7 @@ Tools:
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional
 
 from fastmcp import FastMCP
@@ -18,7 +19,25 @@ from fastmcp import FastMCP
 import mercari_client as mc
 import watchlist as wl
 
-mcp = FastMCP(name="MercariJP")
+# The original stdio integration remains the default; HTTP is explicitly
+# enabled and refuses to start unless owner-restricted OAuth is configured.
+_transport = os.environ.get("MERCARI_MCP_TRANSPORT", "stdio").lower()
+if _transport == "http":
+    from remote_config import RemoteConfig
+
+    _remote = RemoteConfig.from_env()
+    mcp = FastMCP(name="MercariJP", auth=_remote.build_auth())
+elif _transport == "stdio":
+    mcp = FastMCP(name="MercariJP")
+else:
+    raise ValueError("MERCARI_MCP_TRANSPORT must be stdio or http")
+
+
+@mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+async def healthz(request):
+    from starlette.responses import JSONResponse
+
+    return JSONResponse({"status": "ok"})
 
 
 def _safe(fn, *args, **kwargs) -> dict[str, Any]:
@@ -36,6 +55,7 @@ def _safe(fn, *args, **kwargs) -> dict[str, Any]:
 
 @mcp.tool(
     name="search_mercari_jp",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     description="""Search Mercari Japan (jp.mercari.com) listings.
 
 Parameters:
@@ -96,6 +116,7 @@ def search_mercari_jp(
 
 @mcp.tool(
     name="search_summary",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     description="""Summary view of a Mercari JP search: price stats, the 5 cheapest
 listings, and the cheapest listing per item condition.
 
@@ -133,6 +154,7 @@ def search_summary(
 
 @mcp.tool(
     name="get_item_detail",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     description="""Full detail of one Mercari JP item. Accepts an item id (e.g.
 "m62744854996") or a product URL (https://jp.mercari.com/item/m...).
 
@@ -148,6 +170,7 @@ def get_item_detail(item: str) -> dict[str, Any]:
 
 @mcp.tool(
     name="seller_check",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     description="""Seller profile and risk assessment for the seller of an item.
 Pass an item id or URL. Returns the item brief, the seller block (ratings,
 bad_ratio_pct, num_sell_items, quick_shipper, is_official, member_since) and an
@@ -163,6 +186,7 @@ def seller_check(item: str) -> dict[str, Any]:
 
 @mcp.tool(
     name="price_check",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     description="""Market-price check from SOLD listings (status sold_out).
 
 Parameters: keyword, exclude_keywords, min_price, max_price, sample_size
@@ -205,6 +229,7 @@ def price_check(
 
 @mcp.tool(
     name="watch_add",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     description="""Save a Mercari search as a watch for monitoring. The first
 watch_check stores a baseline; later checks report NEW listings and price drops.
 
@@ -233,7 +258,7 @@ def watch_add(
     )
 
 
-@mcp.tool(name="watch_list", description="List all saved Mercari watches (id, keyword, filters, tracked_items, last_checked).")
+@mcp.tool(name="watch_list", annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}, description="List all saved Mercari watches (id, keyword, filters, tracked_items, last_checked).")
 def watch_list() -> dict[str, Any]:
     def run() -> dict[str, Any]:
         watches = wl.list_watches()
@@ -242,7 +267,7 @@ def watch_list() -> dict[str, Any]:
     return _safe(run)
 
 
-@mcp.tool(name="watch_remove", description="Remove a saved watch by its id (w_xxxxxxxx).")
+@mcp.tool(name="watch_remove", annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False}, description="Remove a saved watch by its id (w_xxxxxxxx).")
 def watch_remove(watch_id: str) -> dict[str, Any]:
     def run() -> dict[str, Any]:
         ok = wl.remove_watch(watch_id)
@@ -253,6 +278,7 @@ def watch_remove(watch_id: str) -> dict[str, Any]:
 
 @mcp.tool(
     name="watch_check",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     description="""Run the saved watches now: searches active listings (newest
 first, up to `limit` items per watch, default 60) and reports new listings and
 price drops since the previous check. First run for a watch stores a baseline
@@ -273,4 +299,13 @@ def watch_check(watch_id: Optional[str] = None, limit: int = 60) -> dict[str, An
 
 
 if __name__ == "__main__":
-    mcp.run()
+    if _transport == "http":
+        # Stateless MCP requests recover cleanly after Railway sleeps.
+        # Disable access logs to avoid logging OAuth callback query strings.
+        mcp.run(
+            transport="http", host="0.0.0.0", port=_remote.port, path="/mcp",
+            stateless_http=True, json_response=True, show_banner=False,
+            uvicorn_config={"access_log": False},
+        )
+    else:
+        mcp.run()

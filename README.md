@@ -18,12 +18,99 @@ seller checks, a watchlist and caching.
 ```bash
 git clone https://github.com/hafizhulk/mercari-jp-mcp.git
 cd mercari-jp-mcp
-uv venv
-uv pip install -e ".[dev]"
+uv sync --locked --extra dev --no-install-project
 ```
 
-> Do **not** use `uv run server.py` unless `uv.lock` is in sync (it is regenerated
-> in this repo). `fastmcp>=3` does not work here — the project pins `fastmcp>=2.14,<3`.
+> Use the checked-in uv lockfile: it overrides obsolete network/crypto pins in
+> mercari 2.2.1. FastMCP is locked to 2.14.x; the 3.x API differs.
+> Deployment uses Python 3.12. Local stdio behavior is unchanged.
+
+## Remote MCP for ChatGPT (Railway)
+
+The Dockerfile runs a **private, single-owner** MCP server over Streamable HTTP
+at `/mcp`. All nine tools require GitHub OAuth. The server refuses to start
+without the required configuration. The default local mode remains stdio.
+
+### 1. Create the Railway service
+- Sign into [Railway](https://railway.com/) and select a Free project (check
+  [current limits](https://docs.railway.com/pricing/free-plan)).
+- Add a GitHub service from this repository and select the branch containing
+  this deployment setup. Railway auto-detects the root Dockerfile; do not
+  override its start command.
+- Attach a single persistent volume mounted at **`/data`**. Keep one replica;
+  the volume contains both watchlist data and encrypted OAuth state.
+- In **Settings → Networking → Public Networking**, generate a Railway domain.
+  Call the resulting HTTPS origin `BASE_URL` (without `/mcp`).
+- In the service's Deploy settings configure **Healthcheck Path** `/healthz`
+  and a timeout of 120 seconds. The first deployment may fail until the OAuth
+  variables and volume are configured; that is expected.
+
+### 2. Create a GitHub OAuth App
+Go to [GitHub Developer Settings → OAuth Apps](https://github.com/settings/developers),
+then register a new OAuth App:
+- Application name: MercariJP MCP
+- Homepage URL: `BASE_URL`
+- Authorization callback URL: `BASE_URL/auth/callback`
+
+Generate a client secret. This is a GitHub **OAuth App**, not a PAT or a
+GitHub App. Find your stable numeric user ID via
+`https://api.github.com/users/YOUR_LOGIN` (the `id` field).
+
+### 3. Set Railway service Variables
+| Variable | Value |
+|---|---|
+| `MERCARI_PUBLIC_BASE_URL` | Your generated HTTPS origin, no trailing `/mcp` |
+| `MERCARI_GITHUB_CLIENT_ID` | OAuth App client ID |
+| `MERCARI_GITHUB_CLIENT_SECRET` | OAuth App client secret |
+| `MERCARI_GITHUB_ALLOWED_USER_ID` | Your numeric GitHub account ID |
+| `MERCARI_OAUTH_SIGNING_KEY` | Random secret, at least 32 characters |
+
+Generate a strong signing key locally (do not commit or share it):
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+The Dockerfile sets `MERCARI_MCP_TRANSPORT=http`,
+`MERCARI_MCP_DATA_DIR=/data/watchlist`, and `FASTMCP_HOME=/data/fastmcp`.
+Railway injects `PORT` and `RAILWAY_VOLUME_MOUNT_PATH` automatically.
+Do not put secrets in GitHub, URLs or the Dockerfile; enter them in Railway's
+Variables UI. Keep the signing key stable across sleep/redeploy; rotating it
+invalidates old tokens and encrypted OAuth state.
+
+Deploy (or redeploy) and check:
+```bash
+curl -i https://YOUR_DOMAIN/healthz
+# Expected HTTP 200, {"status":"ok"}
+curl -i -X POST https://YOUR_DOMAIN/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+# Expected HTTP 401 without credentials (not 200).
+```
+
+### 4. Connect to ChatGPT
+From ChatGPT on the web, visit [Plugins](https://chatgpt.com/plugins),
+select **+ → Add custom MCP server**, then enter:
+- Name: MercariJP
+- Server URL: `BASE_URL/mcp`
+- Authentication: OAuth (dynamic client registration, if requested).
+  The GitHub OAuth credentials belong in Railway, not ChatGPT.
+
+Create privately, review the tools and sign into GitHub as the allowed
+account. Verify all nine tools are discovered; try a search and
+`watch_list`. The GitHub OAuth app's callback is the server callback above;
+FastMCP restricts the downstream OAuth redirects to ChatGPT's supported
+callback paths.
+
+### Operational notes
+Railway Free has a monthly usage cap and may sleep when idle. The first
+request can be slow while it wakes. Keep persistent storage attached to
+preserve both the watchlist and OAuth sessions. Monitoring requires an
+explicit `watch_check` call or separately configured scheduler; this deploy
+does not create one. Confirm outbound access to `api.mercari.jp` with a
+real search after deployment; provider connectivity and quotas may vary.
+Do not publish this single-account server to other users.
 
 ## Tools
 
